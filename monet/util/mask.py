@@ -26,6 +26,11 @@ MONET_CACHE_DIR = os.path.join(os.path.expanduser("~"), ".monet", "masks")
 # Package data directory for masks
 PACKAGE_MASK_DIR = os.path.join(os.path.dirname(__file__), "data", "masks")
 NCEP_POLY_DIR = os.path.join(os.path.dirname(__file__), "data", "ncep", "regions")
+# Bundled reference-region polygons (no download needed). IPCC AR6 (WGI v4)
+# polygons are redistributed from the SantanderMetGroup/ATLAS
+# reference-regions collection (CC BY 4.0) — see data/ipcc/README.md.
+IPCC_DIR = os.path.join(os.path.dirname(__file__), "data", "ipcc")
+IPCC_AR6_GEOJSON = os.path.join(IPCC_DIR, "IPCC-WGI-reference-regions-v4.geojson")
 
 # Ordered for stable, exclusive assignment when source polygons overlap.
 NCEP_BASE_REGIONS = (
@@ -195,8 +200,34 @@ class RegionDefinitions:
         return gpd.GeoDataFrame({"region": list(regions.keys()), "geometry": geoms}, crs="EPSG:4326")
 
     @staticmethod
+    def get_ipcc_ar6(output_dir: str = MONET_CACHE_DIR) -> str | None:
+        """Return the IPCC AR6 (WGI v4) reference-region polygon path.
+
+        The polygons are **bundled with MONET** (``util/data/ipcc/``), so the
+        common path performs no network access. Only if the packaged file is
+        missing does this fall back to the upstream ATLAS download.
+
+        Parameters
+        ----------
+        output_dir : str, optional
+            Cache directory used only by the download fallback.
+
+        Returns
+        -------
+        str or None
+            Path to the vendored GeoJSON (or the downloaded shapefile).
+        """
+        if os.path.exists(IPCC_AR6_GEOJSON):
+            return IPCC_AR6_GEOJSON
+        return RegionDefinitions.download_ipcc_ar6(output_dir)
+
+    @staticmethod
     def download_ipcc_ar6(output_dir: str = MONET_CACHE_DIR) -> str | None:
-        """Downloads IPCC AR6 Reference Regions (v4) polygons.
+        """Download IPCC AR6 Reference Regions (v4) polygons (fallback only).
+
+        The ATLAS reference-region files moved into a per-region directory on
+        the ``devel`` branch; the previous flat ``main`` path 404s. Prefer the
+        bundled copy (:meth:`get_ipcc_ar6`) — this is a network fallback.
 
         Parameters
         ----------
@@ -206,11 +237,11 @@ class RegionDefinitions:
         Returns
         -------
         str or None
-            Path to the downloaded shapefile.
+            Path to the downloaded GeoJSON, or None on failure.
         """
-        url = "https://github.com/SantanderMetGroup/ATLAS/raw/main/reference-regions/IPCC-WGI-reference-regions-v4.zip"
+        url = "https://raw.githubusercontent.com/SantanderMetGroup/ATLAS/devel/reference-regions/WGI-reference-regions-v4/IPCC-WGI-reference-regions-v4.geojson"
         return RegionDefinitions._fetch_shapefile(
-            url, "IPCC-WGI-reference-regions-v4.zip", "IPCC-WGI-reference-regions-v4.shp", output_dir
+            url, "IPCC-WGI-reference-regions-v4.geojson", "IPCC-WGI-reference-regions-v4.geojson", output_dir
         )
 
     @staticmethod
@@ -452,6 +483,30 @@ class EarthMask:
         self.region_map = data["region_map"].item()
         self.height, self.width = self.mask.shape
 
+    @property
+    def region_names(self) -> list[str]:
+        """Sorted region names defined by this mask (e.g. AR6 acronyms).
+
+        MDT and other consumers use this instead of hardcoding region lists:
+        the mask is the single source of truth for which regions exist.
+        """
+        return sorted(str(name) for name in self.region_map.values() if name is not None)
+
+    def region_ids(self, names: t.Iterable[str]) -> list[int]:
+        """Map region names to their integer ids (inverse of ``region_map``).
+
+        Raises
+        ------
+        KeyError
+            If any requested name is not part of this mask, naming the
+            unknown and available regions.
+        """
+        inverse = {str(name): rid for rid, name in self.region_map.items()}
+        missing = [n for n in names if str(n) not in inverse]
+        if missing:
+            raise KeyError(f"Mask has no region(s) {missing}. Available: {sorted(inverse)}")
+        return [inverse[str(n)] for n in names]
+
     def _logic(self, lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
         """Core masking logic for NumPy arrays.
 
@@ -557,7 +612,8 @@ def get_mask(mask_name: str, resolution: float = 0.05) -> EarthMask | NCEPPolyli
         if mask_name == "giorgi":
             builder.build(RegionDefinitions.get_giorgi_regions(), mask_path, "region")
         elif mask_name == "ipcc_ar6":
-            shp = RegionDefinitions.download_ipcc_ar6()
+            # Bundled polygons first (no network); download is a fallback.
+            shp = RegionDefinitions.get_ipcc_ar6()
             if shp:
                 builder.build(gpd.read_file(shp), mask_path, "Acronym")
         elif mask_name == "epa_eco":
@@ -636,3 +692,64 @@ def query_mask(
         # Assume Pandas
         obj[new_var] = mask.query(lat, lon)
         return obj
+
+
+def list_regions(mask_name: str, resolution: float = 0.05) -> list[str]:
+    """Return the region names a mask defines (single source of truth).
+
+    Consumers such as MDT resolve configured region sets through this
+    function instead of hardcoding names like the IPCC AR6 acronyms.
+
+    Parameters
+    ----------
+    mask_name : str
+        Mask name, e.g. ``"ipcc_ar6"`` or ``"giorgi"``.
+    resolution : float, default: 0.05
+        Raster resolution used when the mask must be built.
+
+    Returns
+    -------
+    list of str
+        Sorted region names.
+    """
+    return get_mask(mask_name, resolution=resolution).region_names
+
+
+def resolve_regions(
+    mask_name: str,
+    regions: t.Iterable[str] | str | None = None,
+    resolution: float = 0.05,
+) -> list[str]:
+    """Expand a region request against a mask's definitions.
+
+    ``regions`` accepts an explicit iterable, the string ``"all"`` (or
+    ``None``) meaning every region in the mask, or a single name. This keeps
+    region-set knowledge in MONET so callers only pass a mask name.
+
+    Parameters
+    ----------
+    mask_name : str
+        Mask name, e.g. ``"ipcc_ar6"``.
+    regions : iterable of str, str, or None, optional
+        ``None``/``"all"`` → every region; a string or iterable → only those.
+    resolution : float, default: 0.05
+        Raster resolution used when the mask must be built.
+
+    Returns
+    -------
+    list of str
+        Sorted, validated region names.
+
+    Raises
+    ------
+    KeyError
+        If a requested region is not defined by the mask.
+    """
+    available = list_regions(mask_name, resolution=resolution)
+    if regions is None or (isinstance(regions, str) and regions.strip().lower() == "all"):
+        return available
+    requested = [regions] if isinstance(regions, str) else list(regions)
+    missing = [r for r in requested if r not in available]
+    if missing:
+        raise KeyError(f"Mask '{mask_name}' has no region(s) {missing}. Available: {available}")
+    return sorted(requested)
