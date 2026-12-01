@@ -68,6 +68,104 @@ NCEP_COMPOUNDS = {
     "ncep_conus": ("APL", "GAC", "LMV", "MDW", "NEC", "SEC", "GRB", "NMT", "NPL", "NWC", "SMT", "SPL", "SWC", "SWD"),
 }
 
+# ---------------------------------------------------------------------------
+# Simplified global region sets
+# ---------------------------------------------------------------------------
+# A single-label raster stores exactly one region per cell, so a set that mixes
+# a globe-covering domain with sub-domains can only be resolved by arbitrary
+# precedence. Verification does not need that: it needs several *independent*
+# decompositions, each answering a different question and each internally
+# non-overlapping. Consumers therefore pick the set that matches the science:
+#
+#   glb         whole globe, one region      -> the overall score
+#   glb_zonal   latitude bands, a partition  -> does skill vary with latitude?
+#   glb_marine  ocean basins, disjoint       -> buoy / SST / ship verification
+#   glb_domain  named forecast domains       -> "how did we do over the PNA?"
+#
+# Sets may overlap EACH OTHER (a North-Pacific point is also northern
+# extratropical); within a set they must not. Extents are
+# ``(lon_min, lon_max, lat_min, lat_max)`` in degrees with longitudes on a
+# 0-360 scale so basin extents read naturally; dateline-crossing spans are
+# split into two polygons when the raster is built.
+
+#: Latitude bands that EXACTLY PARTITION the globe: every cell gets one label
+#: and no cell is unlabelled. Additivity is the point -- per-band sample counts
+#: reconcile with the global total, so a band table can be checked against the
+#: global one.
+#:
+#: NOTE ON EXTENTS: the requested set used NHX = 20N-80N and N60 = 60N-90N,
+#: which overlap over 60-80N and leave 80-90N unrepresented by either band. A
+#: partition requires a choice, so 20-60N is assigned to NHX and 60-90N to the
+#: Arctic cap. Change these two numbers if the 80N boundary matters more than
+#: additivity.
+GLOBAL_ZONES: dict[str, tuple[float, float, float, float]] = {
+    "N60": (-180.0, 180.0, 60.0, 90.0),  # Arctic cap
+    "NHX": (-180.0, 180.0, 20.0, 60.0),  # Northern Hemisphere extratropics
+    "TRO": (-180.0, 180.0, -20.0, 20.0),  # Tropics
+    "SHX": (-180.0, 180.0, -60.0, -20.0),  # Southern Hemisphere extratropics
+    "S60": (-180.0, 180.0, -90.0, -60.0),  # Antarctic cap
+}
+
+#: Ocean basins, mutually disjoint. These are RECTANGULAR approximations, not
+#: land/sea masks: 280-360E x 0-60N also covers western Europe. They are
+#: intended for marine observations (buoys, SST), where land points are
+#: already absent from the sample. Use the ``land`` mask or ``ipcc_ar6`` when
+#: a land/sea split is what you actually need.
+GLOBAL_MARINE_BASINS: dict[str, tuple[float, float, float, float]] = {
+    "NPO": (100.0, 250.0, 0.0, 60.0),  # North Pacific
+    "SPO": (140.0, 290.0, -60.0, 0.0),  # South Pacific
+    "NAO": (280.0, 360.0, 0.0, 60.0),  # North Atlantic
+    "SAO": (300.0, 360.0, -60.0, 0.0),  # South Atlantic
+}
+
+#: Named forecast-verification domains, mutually disjoint. PNA is a standard
+#: EMC/CPC verification area; CAM and NSA are tropical/subtropical regions.
+#: PNA is kept OUT of the marine set precisely because its 180-320E span would
+#: otherwise collide with the North Atlantic basin.
+#:
+#: CAM and NSA are split at 77W (the Panama/Colombia isthmus). The requested
+#: extents overlapped by 3 degrees there (CAM -92..-77, NSA -80..-35), which a
+#: single-label raster cannot represent without arbitrary precedence, so NSA
+#: starts at 77W instead of 80W.
+GLOBAL_NAMED_DOMAINS: dict[str, tuple[float, float, float, float]] = {
+    "PNA": (180.0, 320.0, 20.0, 75.0),  # Pacific-North America
+    "CAM": (-92.0, -77.0, 7.0, 18.0),  # Central America
+    "NSA": (-77.0, -35.0, 0.0, 12.0),  # Northern South America
+}
+
+#: The three decomposition sets, keyed by the mask name a config would use.
+GLOBAL_REGION_SETS: dict[str, dict[str, tuple[float, float, float, float]]] = {
+    "glb_zonal": GLOBAL_ZONES,
+    "glb_marine": GLOBAL_MARINE_BASINS,
+    "glb_domain": GLOBAL_NAMED_DOMAINS,
+}
+
+#: Names that mean "the entire globe" for any mask. Consumers treat these as
+#: "do not filter": a single-label raster cannot express a domain that contains
+#: every other domain, so the whole globe is its own mask (``glb``) with one
+#: region rather than a member of a set.
+GLOBAL_REGION_ALIASES = frozenset({"GLB", "GLOBAL", "EARTH"})
+
+
+def is_global_region(name: str) -> bool:
+    """Return True when *name* means "the whole globe" rather than a subset.
+
+    Verification code uses this to decide whether a region request should
+    produce per-region tables at all: ``GLB`` means "one overall score", not
+    "one score per region".
+
+    Parameters
+    ----------
+    name : str
+        Region name, e.g. ``"GLB"``, ``"NHX"``, ``"WNA"``.
+
+    Returns
+    -------
+    bool
+        True for ``GLB``/``GLOBAL``/``EARTH`` (case-insensitive).
+    """
+    return str(name).strip().upper() in GLOBAL_REGION_ALIASES
+
 
 class NCEPPolylineMask:
     """Evaluate MET NCEP polylines directly at requested coordinates."""
@@ -162,6 +260,87 @@ class NCEPPolylineMask:
 
 class RegionDefinitions:
     """Definitions and downloaders for various region datasets."""
+
+    @staticmethod
+    def _lon360_to_boxes(lon_min: float, lon_max: float, lat_min: float, lat_max: float) -> list[tuple[float, float, float, float]]:
+        """Convert a 0-360 longitude span into one or two [-180, 180] boxes.
+
+        A span such as 100E-250E crosses the dateline, so it is split into
+        ``(100, 180)`` and ``(-180, -110)``. Longitudes already inside
+        ``[-180, 180]`` are returned unchanged.
+        """
+        # Normalise both ends into [-180, 180), keeping direction of travel.
+        start = ((lon_min + 180.0) % 360.0) - 180.0
+        end = ((lon_max + 180.0) % 360.0) - 180.0
+        full_span = abs(lon_max - lon_min) >= 360.0
+
+        if full_span:
+            return [(-180.0, 180.0, lat_min, lat_max)]
+        if lon_min >= -180.0 and lon_max <= 180.0:
+            # Already expressed west-to-east inside the raster domain.
+            return [(lon_min, lon_max, lat_min, lat_max)]
+        if start < end:
+            # Survives the wrap without crossing the dateline (e.g. 190E-230E).
+            return [(start, end, lat_min, lat_max)]
+        # Crosses the dateline: two pieces.
+        return [(start, 180.0, lat_min, lat_max), (-180.0, end, lat_min, lat_max)]
+
+    @staticmethod
+    def get_global_regions(set_name: str = "glb") -> t.Any:
+        """Return one simplified global region set as rectangular polygons.
+
+        The sets are deliberately split by purpose so that no set contains
+        overlapping members (see :data:`GLOBAL_REGION_SETS`):
+
+        ``"glb"``
+            The whole globe as a single region, ``GLB``. Every cell carries the
+            same label, so this mask is equivalent to "no region filter" and
+            yields exactly one overall score.
+        ``"glb_zonal"``
+            Arctic / northern extratropics / tropics / southern extratropics /
+            Antarctic. A true partition of the globe.
+        ``"glb_marine"``
+            North & South Pacific, North & South Atlantic basins. Mutually
+            disjoint; intended for marine observations.
+        ``"glb_domain"``
+            Named forecast-verification domains: PNA, CAM, NSA.
+
+        Parameters
+        ----------
+        set_name : str, default: "glb"
+            One of ``"glb"`` or a key of :data:`GLOBAL_REGION_SETS`.
+
+        Returns
+        -------
+        geopandas.GeoDataFrame
+            One row per polygon, with a ``region`` column.
+
+        Raises
+        ------
+        ValueError
+            If ``set_name`` is not a known global set.
+        """
+        if not HAS_REGIONS_DEPS:
+            raise ImportError("geopandas and shapely are required for get_global_regions. Install 'monet[regions]'.")
+
+        if set_name.lower() == "glb":
+            # One label for the entire globe; no precedence questions.
+            globe = [box(-180.0, -90.0, 180.0, 90.0)]
+            return gpd.GeoDataFrame({"region": ["GLB"], "geometry": globe}, crs="EPSG:4326")
+
+        if set_name.lower() not in GLOBAL_REGION_SETS:
+            raise ValueError(f"Unknown global region set {set_name!r}; expected 'glb' or one of {sorted(GLOBAL_REGION_SETS)}")
+
+        names: list[str] = []
+        geoms: list[t.Any] = []
+        for name, (lon_min, lon_max, lat_min, lat_max) in GLOBAL_REGION_SETS[set_name.lower()].items():
+            for piece in RegionDefinitions._lon360_to_boxes(lon_min, lon_max, lat_min, lat_max):
+                names.append(name)
+                # box(minx, miny, maxx, maxy) -- note latitude is the Y extent, so
+                # the tuple order here is NOT the (lon_min, lon_max, lat_min,
+                # lat_max) order used by the tables above.
+                geoms.append(box(piece[0], piece[2], piece[1], piece[3]))
+        return gpd.GeoDataFrame({"region": names, "geometry": geoms}, crs="EPSG:4326")
 
     @staticmethod
     def get_giorgi_regions() -> t.Any:
@@ -611,6 +790,8 @@ def get_mask(mask_name: str, resolution: float = 0.05) -> EarthMask | NCEPPolyli
         builder = MaskBuilder(resolution=resolution)
         if mask_name == "giorgi":
             builder.build(RegionDefinitions.get_giorgi_regions(), mask_path, "region")
+        elif mask_name == "glb" or mask_name in GLOBAL_REGION_SETS:
+            builder.build(RegionDefinitions.get_global_regions(mask_name), mask_path, "region")
         elif mask_name == "ipcc_ar6":
             # Bundled polygons first (no network); download is a fallback.
             shp = RegionDefinitions.get_ipcc_ar6()
@@ -682,7 +863,6 @@ def query_mask(
         else:
             res.name = new_var
             out = res
-
         # Update history
         from .conventions import update_history
 
@@ -700,10 +880,15 @@ def list_regions(mask_name: str, resolution: float = 0.05) -> list[str]:
     Consumers such as MDT resolve configured region sets through this
     function instead of hardcoding names like the IPCC AR6 acronyms.
 
+    For the simplified global sets ``GLB`` is a real region of the ``glb``
+    mask (the whole globe), so it appears here like any other name; the
+    decomposition sets (``glb_zonal``, ``glb_marine``, ``glb_domain``) list
+    their own members and never contain ``GLB``.
+
     Parameters
     ----------
     mask_name : str
-        Mask name, e.g. ``"ipcc_ar6"`` or ``"giorgi"``.
+        Mask name, e.g. ``"ipcc_ar6"``, ``"giorgi"``, ``"glb_zonal"``.
     resolution : float, default: 0.05
         Raster resolution used when the mask must be built.
 
