@@ -116,6 +116,11 @@ def _pair_xarray(
     time_dim = None
     if time_matching:
         if "time" in model.dims:
+            # A forecast model may carry a valid_time mirror of its time axis
+            # (CF normalization). Drop the redundant mirror before renaming so
+            # the rename cannot conflict; the per-sample values stay on time.
+            if "valid_time" in model.variables and "valid_time" not in model.dims:
+                model = model.drop_vars("valid_time")
             model = model.rename({"time": "valid_time"})
             time_dim = "valid_time"
         elif "valid_time" in model.dims:

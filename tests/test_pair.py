@@ -308,3 +308,25 @@ def test_pair_preserves_remap_close_callback(sample_model, sample_obs_ds):
 
     result.close()
     assert closed == [True]
+
+
+def test_pair_model_with_valid_time_mirror(sample_model, sample_obs_ds):
+    """A CF-normalized model carrying both time and a valid_time mirror pairs.
+
+    Regression: renaming time -> valid_time used to raise
+    ``ValueError: the new name 'valid_time' conflicts`` when the model already
+    had a valid_time mirror of its sample axis.
+    """
+    model = sample_model.assign_coords(valid_time=sample_model["time"])
+    values = np.broadcast_to(np.arange(24)[:, None], (24, 2)).astype(float)
+    remapped = xr.Dataset(
+        {"ozone": (("valid_time", "siteid"), values)},
+        coords={"valid_time": sample_model.time.values, "siteid": sample_obs_ds.siteid},
+    )
+
+    with patch("monet.util.resample.resample", return_value=remapped):
+        result = pair(model, sample_obs_ds)
+
+    assert "ozone" in result.data_vars
+    assert result.sizes["time"] == 24
+    np.testing.assert_array_equal(result.time.values, sample_obs_ds.time.values)
