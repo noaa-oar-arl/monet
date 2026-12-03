@@ -63,7 +63,9 @@ def test_nearest_forecast_selects_values_and_provenance(forecast, stations, meth
         ):
             assert result.coords[name].dims == ("time",)
             np.testing.assert_array_equal(result.coords[name].values, expected[coordinate].values)
-        np.testing.assert_array_equal(result.forecast_time_offset.values, pd.to_timedelta(["0h", "1h", "1h", "1h", "-30min"]).values)
+        np.testing.assert_array_equal(
+            result.forecast_time_offset.values, pd.to_timedelta(["0h", "1h", "1h", "1h", "-30min"]).values
+        )
         audit = json.loads(result.attrs["monet_time_match"])
         assert audit["n_paired"] == 5
         assert audit["excluded"]["out_of_time_tolerance"] == 1
