@@ -49,7 +49,9 @@ def test_keeps_the_name_when_no_alternative_exists():
 
 def test_resolves_when_the_bare_name_is_absent():
     """Only the suffixed field exists, so that is the model side."""
-    ds = xr.Dataset({"temperature_model": (("model", "time"), np.zeros((2, 3)))}, coords={"model": ["a", "b"], "time": np.arange(3)})
+    ds = xr.Dataset(
+        {"temperature_model": (("model", "time"), np.zeros((2, 3)))}, coords={"model": ["a", "b"], "time": np.arange(3)}
+    )
     assert resolve_model_field(ds, "temperature") == "temperature_model"
 
 

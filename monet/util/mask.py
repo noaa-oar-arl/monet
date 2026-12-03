@@ -830,28 +830,6 @@ def get_mask(mask_name: str, resolution: float = 0.05) -> EarthMask | NCEPPolyli
     return EarthMask(mask_path)
 
 
-def list_regions(mask_name: str, resolution: float = 0.05) -> list[str]:
-    """List a mask's region labels in alphabetical order."""
-    path = _raster_mask_path(mask_name, resolution)
-    if path.is_file():
-        # Read only the region map, leaving the raster compressed.
-        with np.load(path, allow_pickle=True) as data:
-            return sorted(data["region_map"].item().values())
-    return get_mask(mask_name, resolution=resolution).region_names
-
-
-def resolve_regions(mask_name: str, regions: str | t.Iterable[str] | None = None) -> list[str]:
-    """Expand an all-regions request or validate a subset of a named mask."""
-    available = list_regions(mask_name)
-    if regions is None or isinstance(regions, str) and regions == "all":
-        return available
-    requested = {regions} if isinstance(regions, str) else set(regions)
-    unknown = sorted(requested.difference(available))
-    if unknown:
-        raise KeyError(f"Mask {mask_name!r} has no region(s) {unknown}. Available regions: {available}")
-    return [name for name in available if name in requested]
-
-
 def query_mask(
     obj: xr.DataArray | xr.Dataset | t.Any, mask_name: str, resolution: float = 0.05, new_var: str | None = None
 ) -> t.Any:
