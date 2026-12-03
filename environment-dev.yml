@@ -20,7 +20,8 @@ dependencies:
   - pooch
   # AXIS: C++20 compiler compatible with Kokkos, CMake >=3.21, MPI, Kokkos and KokkosKernels.
   - cmake>=3.21
-  - kokkos>=5.1
+  # The conda-forge KokkosKernels 5.1 Linux build links against the Kokkos 5.2 ABI.
+  - "kokkos>=5.2,<5.3"
   - kokkos-kernels>=5.1
   - openmpi
   - scipy
