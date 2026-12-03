@@ -13,13 +13,76 @@ except ImportError:
     has_dask_df = False
 
 
+#: Suffix ``pair`` applies to model fields whose names collide with observations.
+DEFAULT_SUFFIX = "_model"
+
+
+def resolve_model_field(
+    data: xr.Dataset,
+    name: str,
+    *,
+    model_dim: str = "model",
+    suffix: str = DEFAULT_SUFFIX,
+) -> str:
+    """Return the field that holds a **model's** values for ``name``.
+
+    :func:`pair` keeps the observation under its original name and renames the
+    model side to ``<name><suffix>``. A caller that then reads ``name`` for the
+    model gets the *observation*, so comparing the two reports zero error and
+    perfect skill — a silent failure that looks like a good forecast.
+
+    This resolves the role, preferring the field that actually spans
+    ``model_dim``:
+
+    * ``name`` spans ``model_dim`` -> ``name`` (no collision occurred);
+    * ``<name><suffix>`` exists    -> that field;
+    * otherwise ``name`` unchanged, so the caller's own missing-variable error
+      still describes what was asked for.
+
+    Parameters
+    ----------
+    data
+        Dataset produced by :func:`pair` (or any dataset following its naming).
+    name
+        Requested variable name.
+    model_dim
+        Dimension that identifies models. Pass ``None`` to disable the check.
+    suffix
+        Suffix :func:`pair` used.
+
+    Returns
+    -------
+    str
+        The name to read for the model role.
+
+    Examples
+    --------
+    >>> paired = pair(model_ds, obs_ds)
+    >>> obs_var = "temperature"
+    >>> mod_var = resolve_model_field(paired, "temperature")   # 'temperature_model'
+    """
+    if not isinstance(data, xr.Dataset) or not isinstance(name, str) or not name:
+        return name
+    alternative = f"{name}{suffix}"
+    if name in data.variables:
+        spans_models = bool(model_dim) and model_dim in data[name].dims
+        if spans_models:
+            return name
+        if alternative in data.variables:
+            return alternative
+        return name
+    if alternative in data.variables:
+        return alternative
+    return name
+
+
 def pair(
     model: xr.Dataset | xr.DataArray,
     obs: xr.Dataset | xr.DataArray | pd.DataFrame | t.Any,
     *,
     method: str = "nearest",
     interp_time: bool = False,
-    suffix: str = "_model",
+    suffix: str = DEFAULT_SUFFIX,
     merge: bool = True,
     **kwargs: t.Any,
 ) -> xr.Dataset | xr.DataArray | pd.DataFrame | t.Any:
@@ -69,7 +132,7 @@ def _pair_xarray(
     *,
     method: str = "nearest",
     interp_time: bool = False,
-    suffix: str = "_model",
+    suffix: str = DEFAULT_SUFFIX,
     merge: bool = True,
     **kwargs: t.Any,
 ) -> xr.Dataset | xr.DataArray:
@@ -190,7 +253,7 @@ def _pair_dataframe(
     *,
     method: str = "nearest",
     interp_time: bool = False,
-    suffix: str = "_model",
+    suffix: str = DEFAULT_SUFFIX,
     merge: bool = True,
     **kwargs: t.Any,
 ) -> pd.DataFrame | t.Any:
