@@ -1,4 +1,6 @@
+import json
 import typing as t
+from datetime import timedelta
 
 import numpy as np
 import pandas as pd
@@ -84,6 +86,8 @@ def pair(
     interp_time: bool = False,
     suffix: str = DEFAULT_SUFFIX,
     merge: bool = True,
+    time_match: t.Literal["nearest"] | None = None,
+    time_tolerance: str | timedelta | None = None,
     **kwargs: t.Any,
 ) -> xr.Dataset | xr.DataArray | pd.DataFrame | t.Any:
     """Unified interface for pairing model and observation data.
@@ -106,24 +110,156 @@ def pair(
         Suffix for model variables if names conflict.
     merge : bool, default True
         Whether to merge the paired data with the original observations.
+    time_match : {'nearest'}, optional
+        Match a single forecast lead stream to a fixed-site observation Dataset.
+        Forecast records must have increasing, unique datetime valid times
+        (`valid_time`, or `time` if absent), datetime `forecast_reference_time`
+        and timedelta `lead_time` coordinates.
+    time_tolerance : str or datetime.timedelta, optional
+        Required with `time_match='nearest'`. The maximum absolute time offset,
+        inclusive and nonnegative. Ties select the later forecast valid time.
     **kwargs : dict
         Additional arguments passed to regridding backend.
 
     Returns
     -------
     xarray.Dataset, xarray.DataArray, pandas.DataFrame, or dask.dataframe.DataFrame
-        Matched object of the same type as `obs`.
+        Matched object of the same type as `obs`. With nearest forecast time
+        matching, observation rows outside the tolerance are omitted. The result
+        includes matched forecast reference, valid and lead times, the signed
+        forecast-minus-observation time offset and a JSON `monet_time_match`
+        attribute reporting matched and excluded time rows.
 
     Examples
     --------
     >>> paired_df = pair(model_ds, obs_df, method='bilinear')
     """
+    if time_match == "nearest":
+        if interp_time or not merge:
+            raise ValueError("time_match='nearest' requires interp_time=False and merge=True")
+        if not isinstance(time_tolerance, str | timedelta):
+            raise ValueError("time_tolerance must be a finite nonnegative duration string or timedelta")
+        try:
+            tolerance = pd.Timedelta(time_tolerance)
+        except (ValueError, OverflowError) as exc:
+            raise ValueError("time_tolerance must be a finite nonnegative duration") from exc
+        if pd.isna(tolerance) or tolerance < pd.Timedelta(0):
+            raise ValueError("time_tolerance must be a finite nonnegative duration")
+        return _pair_forecast(model, obs, method=method, suffix=suffix, tolerance=tolerance, **kwargs)
+    if time_match is not None or time_tolerance is not None:
+        raise ValueError("Use time_match='nearest' with an explicit time_tolerance")
     if isinstance(obs, xr.Dataset | xr.DataArray):
         return _pair_xarray(model, obs, method=method, interp_time=interp_time, suffix=suffix, merge=merge, **kwargs)
     elif isinstance(obs, pd.DataFrame) or (has_dask_df and isinstance(obs, dd.DataFrame)):
         return _pair_dataframe(model, obs, method=method, interp_time=interp_time, suffix=suffix, merge=merge, **kwargs)
     else:
         raise TypeError(f"Unsupported type for obs: {type(obs)}")
+
+
+def _pair_forecast(
+    model: xr.Dataset | xr.DataArray,
+    obs: t.Any,
+    *,
+    method: str,
+    suffix: str,
+    tolerance: pd.Timedelta,
+    **kwargs: t.Any,
+) -> xr.Dataset:
+    """Match one fixed forecast lead stream to observation time rows."""
+    if not isinstance(obs, xr.Dataset):
+        raise ValueError("time_match='nearest' requires a fixed-site xarray Dataset")
+    lat_name, lon_name = obs.monet._detect_latlon_names(obs)
+    if (
+        not lat_name
+        or not lon_name
+        or obs[lat_name].ndim != 1
+        or obs[lat_name].dims != obs[lon_name].dims
+        or "time" in obs[lat_name].dims
+    ):
+        raise ValueError("time_match='nearest' requires fixed-site latitude and longitude on one station dimension")
+    if "time" not in obs.coords or obs.time.dims != ("time",) or obs.time.dtype.kind != "M":
+        raise ValueError("Observation time must be a one-dimensional datetime coordinate")
+    obs_index = pd.DatetimeIndex(obs.time.values)
+    if obs_index.hasnans:
+        raise ValueError("Observation time must not contain missing values")
+
+    valid = model.coords.get("valid_time", model.coords.get("time"))
+    if valid is None or valid.ndim != 1 or valid.dtype.kind != "M":
+        raise ValueError("Forecast valid_time must be a one-dimensional datetime coordinate")
+    (sample_dim,) = valid.dims
+    valid_index = pd.DatetimeIndex(valid.values)
+    if valid_index.hasnans or not valid_index.is_unique or not valid_index.is_monotonic_increasing:
+        raise ValueError("Forecast valid times must be nonmissing, increasing and unique within one lead stream")
+
+    def forecast_values(name: str, kind: str) -> np.ndarray:
+        coord = model.coords.get(name)
+        if coord is None or coord.dims not in ((), (sample_dim,)) or coord.dtype.kind != kind:
+            raise ValueError(f"Forecast {name} must be a canonical coordinate on {sample_dim!r} or scalar")
+        values = coord.values
+        if np.isnat(values).any():
+            raise ValueError(f"Forecast {name} must not contain missing values")
+        return np.broadcast_to(values, valid.shape)
+
+    reference = forecast_values("forecast_reference_time", "M")
+    lead = forecast_values("lead_time", "m")
+    if lead.size and np.any(lead != lead[0]):
+        raise ValueError("Forecast input must describe a single lead stream")
+    if np.any(lead < np.timedelta64(0, "s")):
+        raise ValueError("Forecast lead time must be nonnegative")
+    if not np.array_equal(reference + lead, valid.values):
+        raise ValueError("Forecast reference time plus lead time must equal valid time")
+
+    positions = valid_index.get_indexer(obs_index, method="nearest", tolerance=tolerance)
+    accepted = positions >= 0
+    selected = positions[accepted]
+    # Supply the point geometry explicitly so AXIS cannot interpret two station
+    # coordinates as independent latitude and longitude axes.
+    (station_dim,) = obs[lat_name].dims
+    target = xr.Dataset(coords={lat_name: obs[lat_name], lon_name: obs[lon_name]})
+    axis_station_dim = "_monet_station_cell"
+    target = target.rename_dims({station_dim: axis_station_dim})
+    target["_monet_station_mesh"] = xr.DataArray(
+        np.int32(0),
+        attrs={"cf_role": "mesh_topology", "topology_dimension": 0, "node_coordinates": f"{lon_name} {lat_name}"},
+    )
+    obs = obs.isel(time=accepted)
+    model = model.isel({sample_dim: selected}).drop_vars(["valid_time", "forecast_reference_time", "lead_time"], errors="ignore")
+    if sample_dim != "time":
+        model = model.rename({sample_dim: "time"})
+    model = model.assign_coords(time=obs.time)
+    paired = target.monet.remap(model, method=method, **kwargs)
+    remap_close = getattr(paired, "_close", None)
+    if station_dim in paired.coords:
+        paired = paired.swap_dims({axis_station_dim: station_dim})
+    else:
+        paired = paired.rename({axis_station_dim: station_dim})
+
+    if isinstance(paired, xr.DataArray):
+        name = paired.name or "model_data"
+        paired = paired.to_dataset(name=name + suffix if name in obs.variables else name)
+    else:
+        paired = paired.rename({name: name + suffix for name in paired.data_vars if name in obs.variables})
+
+    from .conventions import update_history
+
+    update_history(paired, "Paired with observations via monet.pair")
+    result = xr.merge([obs, paired], join="exact", compat="override")
+    result = result.assign_coords(
+        matched_forecast_reference_time=("time", reference[selected]),
+        matched_forecast_valid_time=("time", valid.values[selected]),
+        matched_forecast_lead_time=("time", lead[selected]),
+        forecast_time_offset=("time", valid.values[selected] - obs.time.values),
+    )
+    result.attrs["monet_time_match"] = json.dumps(
+        {
+            "n_paired": selected.size,
+            "excluded": {"out_of_time_tolerance": positions.size - selected.size},
+            "policies": {"time_tolerance": tolerance.isoformat()},
+        }
+    )
+    if remap_close is not None:
+        result.set_close(remap_close)
+    return result
 
 
 def _pair_xarray(

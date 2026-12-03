@@ -18,7 +18,8 @@ dependencies:
   - seaborn
   - xarray
   - cmake>=3.21
-  - kokkos>=5.1
+  # The conda-forge KokkosKernels 5.1 Linux build links against the Kokkos 5.2 ABI.
+  - "kokkos>=5.2,<5.3"
   - kokkos-kernels>=5.1
   - openmpi
   - fortran-compiler
