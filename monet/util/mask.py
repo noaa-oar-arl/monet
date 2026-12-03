@@ -84,6 +84,13 @@ class NCEPPolylineMask:
             # MET stores latitude then longitude; geometry math uses x=longitude.
             self.polygons[acronym] = (points[:, 1], points[:, 0])
 
+    @property
+    def region_names(self) -> list[str]:
+        """Labels produced by this mask."""
+        if self.compound:
+            return [self.mask_name.removeprefix("ncep_").upper()]
+        return sorted(self.polygons)
+
     @staticmethod
     def _contains(lon: np.ndarray, lat: np.ndarray, polygon: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
         """Boundary-inclusive vectorized point-in-polygon with dateline handling."""
@@ -208,7 +215,10 @@ class RegionDefinitions:
         str or None
             Path to the downloaded shapefile.
         """
-        url = "https://github.com/SantanderMetGroup/ATLAS/raw/main/reference-regions/IPCC-WGI-reference-regions-v4.zip"
+        url = (
+            "https://raw.githubusercontent.com/IPCC-WG1/Atlas/ed29da33d38ae767d19caafd4cde06042cbe00f4/"
+            "reference-regions/IPCC-WGI-reference-regions-v4_shapefile.zip"
+        )
         return RegionDefinitions._fetch_shapefile(
             url, "IPCC-WGI-reference-regions-v4.zip", "IPCC-WGI-reference-regions-v4.shp", output_dir
         )
@@ -444,13 +454,23 @@ class EarthMask:
         npz_path : str
             Path to the compressed .npz mask.
         """
-        data = np.load(npz_path, allow_pickle=True)
-        self.mask = data["mask"]
-        self.lat_min = float(data["lat_min"])
-        self.lon_min = float(data["lon_min"])
-        self.resolution = float(data["resolution"])
-        self.region_map = data["region_map"].item()
+        with np.load(npz_path, allow_pickle=True) as data:
+            self.mask = data["mask"]
+            self.lat_min = float(data["lat_min"])
+            self.lon_min = float(data["lon_min"])
+            self.resolution = float(data["resolution"])
+            self.region_map = data["region_map"].item()
         self.height, self.width = self.mask.shape
+
+    @property
+    def region_names(self) -> list[str]:
+        """Labels present in the region map."""
+        return sorted(self.region_map.values())
+
+    def region_ids(self, names: t.Iterable[str]) -> list[int]:
+        """Return raster IDs in the order of the requested labels."""
+        ids_by_name = {name: region_id for region_id, name in self.region_map.items()}
+        return [ids_by_name[name] for name in names]
 
     def _logic(self, lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
         """Core masking logic for NumPy arrays.
@@ -521,6 +541,12 @@ class EarthMask:
         )
 
 
+def _raster_mask_path(mask_name: str, resolution: float) -> Path:
+    filename = f"{mask_name}_{resolution}.npz"
+    packaged = Path(PACKAGE_MASK_DIR, filename)
+    return packaged if packaged.is_file() else Path(MONET_CACHE_DIR, filename)
+
+
 def get_mask(mask_name: str, resolution: float = 0.05) -> EarthMask | NCEPPolylineMask:
     """Get a region mask by name, building it if it doesn't exist.
 
@@ -541,14 +567,7 @@ def get_mask(mask_name: str, resolution: float = 0.05) -> EarthMask | NCEPPolyli
     if normalized_name == "ncep" or normalized_name in NCEP_COMPOUNDS:
         return NCEPPolylineMask(normalized_name)
 
-    # 1. Check in package data directory (shipped with the repository)
-    mask_file = f"{mask_name}_{resolution}.npz"
-    mask_path = os.path.join(PACKAGE_MASK_DIR, mask_file)
-
-    if not os.path.exists(mask_path):
-        # 2. Check in user cache directory
-        mask_path = os.path.join(MONET_CACHE_DIR, mask_file)
-
+    mask_path = os.fspath(_raster_mask_path(mask_name, resolution))
     if not os.path.exists(mask_path):
         if not HAS_REGIONS_DEPS:
             raise ImportError(f"Mask '{mask_name}' not found and optional dependencies for building it are missing.")
@@ -582,6 +601,28 @@ def get_mask(mask_name: str, resolution: float = 0.05) -> EarthMask | NCEPPolyli
             raise ValueError(f"Unknown mask: {mask_name}")
 
     return EarthMask(mask_path)
+
+
+def list_regions(mask_name: str, resolution: float = 0.05) -> list[str]:
+    """List a mask's region labels in alphabetical order."""
+    path = _raster_mask_path(mask_name, resolution)
+    if path.is_file():
+        # Read only the region map, leaving the raster compressed.
+        with np.load(path, allow_pickle=True) as data:
+            return sorted(data["region_map"].item().values())
+    return get_mask(mask_name, resolution=resolution).region_names
+
+
+def resolve_regions(mask_name: str, regions: str | t.Iterable[str] | None = None) -> list[str]:
+    """Expand an all-regions request or validate a subset of a named mask."""
+    available = list_regions(mask_name)
+    if regions is None or isinstance(regions, str) and regions == "all":
+        return available
+    requested = {regions} if isinstance(regions, str) else set(regions)
+    unknown = sorted(requested.difference(available))
+    if unknown:
+        raise KeyError(f"Mask {mask_name!r} has no region(s) {unknown}. Available regions: {available}")
+    return [name for name in available if name in requested]
 
 
 def query_mask(
