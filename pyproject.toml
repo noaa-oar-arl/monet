@@ -24,8 +24,8 @@ classifiers = [
 dependencies = [
   "cartopy",
   "matplotlib",
-  "axis-regrid @ git+https://github.com/NOAA-EMC/HELM.git@dda4cb5cb2b05f082c8637c4ad594fb74d8f8671#subdirectory=libs/axis",
-  "monet-stats @ git+https://github.com/noaa-oar-arl/monet-stats.git",
+  "axis-regrid @ git+https://github.com/NOAA-EMC/HELM.git@develop#subdirectory=libs/axis",
+  "monet-stats @ git+https://github.com/noaa-oar-arl/monet-stats.git@main",
   "netCDF4",
   "numpy",
   "pandas",
@@ -52,7 +52,7 @@ regions = [
     "shapely",
 ]
 obs = [
-    "monetio @ git+https://github.com/noaa-oar-arl/monetio",
+    "monetio @ git+https://github.com/noaa-oar-arl/monetio.git@v1",
 ]
 
 
