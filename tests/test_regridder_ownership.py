@@ -137,3 +137,39 @@ assert reference() is not None
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stderr
     assert "engine released before module teardown" in result.stdout
+
+
+def test_lazy_result_survives_transforms_that_drop_close_callbacks(monkeypatch, registry):
+    """Lazy remap weights stay usable after sel/rename/merge drop close callbacks.
+
+    Regression: pairing transforms the remapped result (time selection, renames,
+    merge) which discard xarray close callbacks; the regridder used to be
+    finalized then, clearing the AXIS worker cache before the graph computed.
+    """
+    events = []
+    engines = []
+
+    def create(*args, **kwargs):
+        owner = make_owner(events)
+        engines.append(weakref.ref(owner._engine))
+        return owner
+
+    monkeypatch.setattr(backend, "create_regridder", create)
+    source = xr.Dataset(
+        {"field": (("time", "lat", "lon"), np.ones((3, 1, 1)))},
+        coords={"time": [0, 1, 2], "lat": [0.0], "lon": [0.0]},
+    ).chunk({"time": 1, "lat": -1, "lon": -1})
+
+    result = backend.resample(source, source)
+    transformed = result.sel(time=[1]).rename({"time": "valid_time"})
+    transformed = xr.merge([transformed, xr.Dataset({"extra": ("valid_time", [5.0])})])
+    gc.collect()
+
+    assert engines[0]() is not None, "regridder finalized before lazy compute"
+    assert not events
+    computed = transformed.compute()
+    np.testing.assert_array_equal(computed.field.values, [[[1.0]]])
+
+    result.close()
+    assert engines[0]() is None
+    assert events == ["closed"]

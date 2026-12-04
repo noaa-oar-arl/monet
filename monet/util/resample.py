@@ -11,6 +11,13 @@ import xarray as xr
 
 logger = logging.getLogger(__name__)
 _LIVE_REGRIDDERS = weakref.WeakSet()
+#: Dimension-name hints for sample (non-spatial) axes that must never be sorted.
+_SAMPLE_DIM_HINTS = ("time", "node", "station", "point", "sample", "site", "record", "index", "obs")
+# Lazy remap graphs reference AXIS weights through a worker-local cache that
+# the regridder's destructor clears. xarray close callbacks are weak and do not
+# survive downstream transforms (sel/rename/merge), so lazy results also hold a
+# strong reference here until they are explicitly closed or the process exits.
+_PENDING_LAZY_REGRIDDERS: dict[int, t.Any] = {}
 
 try:
     import axis
@@ -28,11 +35,12 @@ except (ImportError, OSError) as exc:
 @atexit.register
 def _close_regridders():
     """Release MONET-owned native matrices before Python modules are torn down."""
-    for regridder in list(_LIVE_REGRIDDERS):
+    for regridder in list(_LIVE_REGRIDDERS) + list(_PENDING_LAZY_REGRIDDERS.values()):
         try:
             regridder.close()
         except Exception:  # cleanup must not mask interpreter shutdown
             logger.debug("Could not close MONET's AXIS regridder", exc_info=True)
+    _PENDING_LAZY_REGRIDDERS.clear()
 
 
 AXIS_INSTALL_MESSAGE = (
@@ -278,9 +286,33 @@ def _prepare_grid(obj, side, method):
             raise ValueError(f"AXIS {side} grid has empty spatial coordinates")
         coords.append(coord)
     lat, lon = coords
+    # Rectilinear robustness for gridded sources/targets:
+    #  - GRIB readers often store latitude/longitude as separable 2-D (y, x)
+    #    fields even on rectilinear grids; reduce them to 1-D axes.
+    #  - Reanalysis archives (e.g. ERA5) may store latitude descending; the
+    #    AXIS RectilinearMidpoint mesh policy needs ascending center axes.
+    if not point_mesh_adapter:
+        # Normalization rewrites coordinates only so AXIS can build a
+        # rectilinear mesh (2-D -> 1-D axes, ascending order, canonical names);
+        # the caller's own coordinates are restored on the output below so the
+        # rewrite never leaks into returned data.
+        original_spatial = {str(coord.name): coord for coord in (lat, lon) if str(coord.name) in ds.variables}
+        ds, sort_orders = _normalize_rectilinear_grid(ds)
+        lat = _spatial_coord(ds, "latitude", (lat.name, "latitude", "lat", "y"))
+        lon = _spatial_coord(ds, "longitude", (lon.name, "longitude", "lon", "x"))
+        coords = [lat, lon]
+        if side == "target":
+            normalization_restore = dict(original_spatial)
+        else:
+            normalization_restore = {}
+    else:
+        normalization_restore = {}
+        sort_orders = {}
+    restore_order = sort_orders if side == "target" else {}
     restore = {}
     restore_coords = {}
     restore_coords.update(target_point_coords)
+    restore_coords.update(normalization_restore)
     if point_mesh_adapter:
         ds.attrs["_monet_point_mesh_adapter"] = True
     # AXIS uses coordinate names as rectilinear dimensions. Swap dimensions in a
@@ -309,7 +341,175 @@ def _prepare_grid(obj, side, method):
         if swaps:
             ds = ds.rename_dims(swaps)
             restore = {v: k for k, v in swaps.items()}
-    return ds, restore, restore_coords
+    return ds, restore, restore_coords, restore_order
+
+
+def _drop_shadowed_spatial_aliases(out, restored):
+    """Drop canonical ``latitude``/``longitude`` aliases the caller never used.
+
+    Normalization may rename a caller's ``lat``/``lon`` to the canonical names
+    so AXIS can build the mesh. Once the caller's own coordinates are restored,
+    a leftover canonical 1-D alias would duplicate the same information (and
+    confuse dimension lookups), so it is removed when a restored coordinate
+    describes the same standard name.
+    """
+    names = {str(name) for name in restored}
+    for canonical in ("latitude", "longitude"):
+        if canonical in names or canonical not in out.coords or out[canonical].ndim != 1:
+            continue
+        standard = out[canonical].attrs.get("standard_name")
+        if not standard:
+            continue
+        if any(name != canonical and name in out.variables and out[name].attrs.get("standard_name") == standard for name in names):
+            out = out.drop_vars(canonical)
+    return out
+
+
+def _spatial_coord(ds, standard, fallback_names):
+    """Re-detect a spatial coordinate after normalization (by name/standard_name)."""
+    for name in fallback_names:
+        # ``variables`` rather than ``coords``: readers may carry the spatial
+        # fields as plain data variables (e.g. MPAS ``latCell``/``lonCell``)
+        # and normalization leaves those untouched, so they must still be found.
+        if name in ds.variables:
+            return ds[name]
+    for coord in ds.coords.values():
+        if coord.attrs.get("standard_name") == standard:
+            return coord
+    raise KeyError(f"AXIS could not re-detect {standard} coordinate after normalization")
+
+
+def _normalize_rectilinear_grid(ds):
+    """Normalize a gridded dataset for AXIS rectilinear meshing.
+
+    Reduces separable 2-D lat/lon to 1-D axes and sorts strictly descending
+    spatial axes ascending (data follows). Applied to both the grid used for
+    weight construction and the data being remapped so their layouts agree.
+
+    Longitude bins that straddle the dateline are unwrapped *before* the
+    ascending sort: sorting ``[179.1, -179.1]`` first produces a large negative
+    step, and unwrapping afterwards would then yield a non-monotone axis that
+    AXIS's rectilinear mesh rejects.
+    """
+    lat = next(
+        (ds[c] for c in ds.coords if ds[c].attrs.get("standard_name") == "latitude"),
+        None,
+    )
+    lon = next(
+        (ds[c] for c in ds.coords if ds[c].attrs.get("standard_name") == "longitude"),
+        None,
+    )
+    if lat is None:
+        lat = next((ds[c] for c in ("latitude", "lat") if c in ds.coords), None)
+    if lon is None:
+        lon = next((ds[c] for c in ("longitude", "lon") if c in ds.coords), None)
+    if lat is not None and lon is not None:
+        ds = _reduce_separable_2d_coords(ds, lat, lon)
+    lon_1d = next(
+        (ds[c] for c in ds.coords if ds[c].ndim == 1 and ds[c].dtype.kind in "fc" and c in ("longitude", "lon", "x")),
+        None,
+    )
+    if lon_1d is not None and lon_1d.size > 1:
+        values = np.asarray(lon_1d.values, dtype=np.float64)
+        if np.isfinite(values).all() and np.any(np.abs(np.diff(values)) > 180):
+            ds = ds.assign({lon_1d.name: lon_1d.copy(data=np.rad2deg(np.unwrap(np.deg2rad(values))))})
+            logger.debug("Unwrapped longitude bins across the dateline for meshing.")
+    ds, sort_orders = _sort_ascending_spatial_axes(ds)
+    # Canonicalize spatial coordinate names to latitude/longitude. AXIS's
+    # rectilinear dim-swap relies on coord names differing from their dims;
+    # archives that name the degree axes exactly y/x (coord name == dim name)
+    # otherwise collapse a spatial dimension in the output. Assign canonical
+    # 1-D coords along the existing dims (keeping the dims) so the swap/restore
+    # path engages uniformly and the original dim names are restored afterwards.
+    for standard, canonical, candidates, units in (
+        ("latitude", "latitude", ("lat", "y"), "degrees_north"),
+        ("longitude", "longitude", ("lon", "x"), "degrees_east"),
+    ):
+        coord = next((ds[c] for c in ds.coords if ds[c].attrs.get("standard_name") == standard), None)
+        if coord is None:
+            coord = next((ds[c] for c in candidates if c in ds.coords and ds[c].ndim == 1), None)
+        if coord is None or coord.ndim != 1 or coord.name == canonical or canonical in ds.coords:
+            continue
+        dim = coord.dims[0]
+        attrs = dict(coord.attrs)
+        attrs.setdefault("standard_name", standard)
+        attrs.setdefault("units", units)
+        ds = ds.assign_coords({canonical: (dim, np.asarray(coord.values), attrs)})
+        # Drop the original coord so standard_name detection is unambiguous;
+        # the dimension itself is retained for the swap/restore path.
+        ds = ds.drop_vars(str(coord.name))
+    return ds, sort_orders
+
+
+def _reduce_separable_2d_coords(ds, lat, lon):
+    """Reduce separable 2-D latitude/longitude to 1-D rectilinear axes.
+
+    GRIB output (e.g. GCAFS/UFS) frequently carries latitude/longitude as
+    2-D (y, x) fields even when the grid is rectilinear. AXIS's structured
+    mesh needs separable 1-D center axes, so when latitude varies only along
+    its first dimension and longitude only along its second, extract the 1-D
+    axes and drop the redundant 2-D fields. Curvilinear (non-separable) grids
+    are returned unchanged.
+    """
+    if lat.ndim != 2 or lon.ndim != 2 or lat.dims != lon.dims:
+        return ds
+    ydim, xdim = lat.dims
+    lat_vals = np.asarray(lat.values)
+    lon_vals = np.asarray(lon.values)
+    if not (np.allclose(lat_vals, lat_vals[:, :1]) and np.allclose(lon_vals, lon_vals[:1, :])):
+        return ds
+    lat1d = lat_vals[:, 0]
+    lon1d = lon_vals[0, :]
+    if not (np.isfinite(lat1d).all() and np.isfinite(lon1d).all()):
+        return ds
+    out = ds.drop_vars([lat.name, lon.name])
+    # Keep the canonical coordinate names on their respective dimensions
+    # (latitude(y), longitude(x)); the dimension-swap branch below renames the
+    # dimensions to match for AXIS and __call__ restores them afterwards.
+    out = out.assign_coords(
+        latitude=(ydim, lat1d, {"standard_name": "latitude", "units": "degrees_north"}),
+        longitude=(xdim, lon1d, {"standard_name": "longitude", "units": "degrees_east"}),
+    )
+    logger.debug("Reduced separable 2-D lat/lon to 1-D axes (%s, %s).", ydim, xdim)
+    return out
+
+
+def _sort_ascending_spatial_axes(ds):
+    """Sort strictly-descending 1-D spatial axes ascending (with their data).
+
+    The AXIS RectilinearMidpoint mesh policy requires finite, separable,
+    strictly monotone ascending center axes. Archives such as ERA5 store
+    latitude descending (90 -> -90); flip such axes so the structured mesh
+    builds. Only 1-D floating axes that are strictly descending are sorted;
+    anything else is left untouched.
+
+    Point and trajectory layouts are never sorted: there the spatial
+    coordinates share one dimension (stations, a flight track, ``time``), so
+    reordering it would permute the samples and pair each observation with a
+    different value.
+    """
+    spatial = [ds[name] for name in ("latitude", "longitude", "lat", "lon", "y", "x") if name in ds.coords and ds[name].ndim == 1]
+    shared_dims = {coord.dims[0] for coord in spatial}
+    point_dimensions = shared_dims if len(shared_dims) < len(spatial) else set()
+    point_dimensions = point_dimensions | {
+        dim for coord in spatial for dim in coord.dims if any(hint in str(dim).lower() for hint in _SAMPLE_DIM_HINTS)
+    }
+    out = ds
+    orders = {}
+    for name in ("latitude", "longitude", "lat", "lon", "y", "x"):
+        if name not in out.coords:
+            continue
+        coord = out[name]
+        if coord.ndim != 1 or coord.size < 2 or coord.dtype.kind not in "fc":
+            continue
+        if coord.dims[0] in point_dimensions:
+            continue
+        vals = np.asarray(coord.values)
+        if np.isfinite(vals).all() and np.all(np.diff(vals) < 0):
+            permutation = np.argsort(vals)
+            orders[coord.dims[0]] = np.argsort(permutation)
+            out = out.sortby(name)
+    return out, orders
 
 
 def _longitude_coord(ds):
@@ -362,11 +562,12 @@ class PersistentRegridder:
     still alive at Python shutdown are closed before native module teardown.
     """
 
-    def __init__(self, engine, source_grid, target_grid, method, source_dims, target_dims, target_coords):
+    def __init__(self, engine, source_grid, target_grid, method, source_dims, target_dims, target_coords, target_order=None):
         self._engine = engine
         self._source_dims = source_dims
         self._target_dims = target_dims
         self._target_coords = target_coords
+        self._target_order = target_order or {}
         self.method = method
         self.source_grid_ds = source_grid
         self.target_grid_ds = target_grid
@@ -378,6 +579,12 @@ class PersistentRegridder:
         if self._engine is None:
             raise RuntimeError("This MONET regridder is closed. Create a new regridder before applying weights.")
         src = _as_dataset(obj)
+        # Weights were built on the normalized grid layout; normalize the data
+        # identically (separable 2-D -> 1-D axes, descending -> ascending). The
+        # permutation is intentionally dropped: the data must follow the mesh,
+        # and only the target side is returned to the caller's own order.
+        if not self.source_grid_ds.attrs.get("_monet_point_mesh_adapter"):
+            src, _ = _normalize_rectilinear_grid(src)
         for new, old in self._source_dims.items():
             if old in src.dims:
                 if new not in src.coords:
@@ -432,8 +639,24 @@ class PersistentRegridder:
         for new, old in self._target_dims.items():
             if new in out.dims:
                 out = out.swap_dims({new: old}) if old in out.coords else out.rename_dims({new: old})
+        # Undo the ascending sort normalization applied to the target axes: the
+        # mesh had to be monotone, but the caller reads results in its own
+        # order, so restore it before re-attaching the caller's coordinates.
+        for dim, order in self._target_order.items():
+            if dim in out.dims and out.sizes[dim] == len(order):
+                out = out.isel({dim: order})
         if self._target_coords:
-            out = out.assign_coords(self._target_coords)
+            # Only coordinates that fit the produced layout: a mocked or
+            # identity backend can return the source layout, and assigning a
+            # target-shaped coordinate onto it would raise a size conflict.
+            restorable = {
+                str(name): coord
+                for name, coord in self._target_coords.items()
+                if all(dim in out.dims and out.sizes[dim] == size for dim, size in zip(coord.dims, coord.shape))
+            }
+            if restorable:
+                out = out.assign_coords(restorable)
+                out = _drop_shadowed_spatial_aliases(out, restorable)
         # AXIS preserves global attrs, but its Dataset path does not preserve each
         # variable's attrs. Restore those without sharing mutable attr dictionaries.
         out.attrs = dict(obj.attrs)
@@ -488,8 +711,8 @@ def create_regridder(
     """
     real_method = _method(method)
     _require_axis()
-    src, source_dims, _ = _prepare_grid(source_grid, "source", real_method)
-    dst, target_dims, target_coords = _prepare_grid(target_grid, "target", real_method)
+    src, source_dims, _, _ = _prepare_grid(source_grid, "source", real_method)
+    dst, target_dims, target_coords, target_order = _prepare_grid(target_grid, "target", real_method)
     if src.attrs.get("_monet_point_mesh_adapter"):
         src = _shift_point_longitudes(src, dst)
     if dst.attrs.get("_monet_point_mesh_adapter"):
@@ -499,7 +722,7 @@ def create_regridder(
     if weights_file is not None:
         engine_options["weights_file"] = str(weights_file)
     engine = Regridder(src, dst, method=real_method, **engine_options)
-    return PersistentRegridder(engine, src, dst, real_method, source_dims, target_dims, target_coords)
+    return PersistentRegridder(engine, src, dst, real_method, source_dims, target_dims, target_coords, target_order)
 
 
 def resample(
@@ -535,7 +758,17 @@ def resample(
         # AXIS workers access weights through a worker-local cache. Keep their
         # owner alive with the lazy xarray result; otherwise the temporary
         # regridder is finalized before the graph computes and clears that cache.
-        out.set_close(regridder.close)
+        # Close callbacks alone are not enough: they are weak and are dropped by
+        # downstream transforms, so also hold a strong reference keyed by the
+        # result until it is closed (or the process exits).
+        token = id(out)
+        _PENDING_LAZY_REGRIDDERS[token] = regridder
+
+        def _close_lazy_result() -> None:
+            _PENDING_LAZY_REGRIDDERS.pop(token, None)
+            regridder.close()
+
+        out.set_close(_close_lazy_result)
     else:
         regridder.close()
     return out
